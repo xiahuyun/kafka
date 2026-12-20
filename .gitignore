@@ -11,6 +11,13 @@
 # Test binary, built with `go test -c`
 *.test
 
+# 本地 go build 产物（无扩展名的可执行文件，按目录名生成）
+/consumer
+/producer
+/group
+/partition
+/admin
+
 # Code coverage profiles and other test artifacts
 *.out
 coverage.html
@@ -32,3 +39,6 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# macOS
+.DS_Store
