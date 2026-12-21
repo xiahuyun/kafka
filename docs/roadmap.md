@@ -8,7 +8,7 @@
 单节点 KRaft 足够             需要 3 broker 才能看副本    需要 3 broker + 直接读日志文件
 ```
 
-环境约定：podman（macOS 上用 `podman machine start` 拉起虚拟机）+ `apache/kafka:3.9.1` 单节点 KRaft；Go 客户端统一用 `franz-go`。
+环境约定：podman（macOS 上用 `podman machine start` 拉起虚拟机）+ `apache/kafka:3.9.1` **3 节点 KRaft**（`deploy/kafka.sh` 管理 kafka-1/2/3，宿主机端口 19092/19094/19095）；Go 客户端统一用 `franz-go`。
 集群启停见 [deploy/kafka.sh](../deploy/kafka.sh)，用法见 [README](../README.md)。
 
 ---
@@ -45,49 +45,75 @@
 
 ---
 
-## 阶段二：高级特性
+## 阶段二：高级特性（已完成，下面是实测结论）
 
-本阶段开始需要 **3 broker** 集群（单节点无法验证副本、ISR、leader 迁移）。建议新增 `deploy/` 下的三节点脚本（每 broker 一个容器 + 各自 controller 端口 + 副本因子 3 的 topic），保留当前单节点脚本用于快速实验。
+集群已扩到 **3 节点 KRaft**：`deploy/kafka.sh` 管理 `kafka-1/2/3`（宿主机端口 19092/19094/19095），
+默认 `replication.factor=3`、`min.insync.replicas=2`、`unclean.leader.election.enable=false`，
+并提供 `stop-broker N` / `start-broker N` 做故障实验。
 
 ### 2.1 幂等与事务（exactly-once 的基础）
 
-- 知识点：producer id / epoch、幂等去重、`transactional.id`、transaction coordinator、`read_committed` 与 LSO、`sendOffsetsToTransaction`（consume-transform-produce 模式）。
-- Go 示例：`examples/transaction`——事务内写两个 topic，中途 `abort` 与 `commit` 各跑一次；消费者分别用 `ReadCommitted` / `ReadUncommitted` 对比结果。
-- 实验：abort 后 `read_committed` 消费者看不到消息，`read_uncommitted` 能看到（脏读）；再看 `__transaction_state` topic 的作用。
-- 验收：能说清「幂等只解决单分区单会话重复，事务解决跨分区原子性」。
+- 知识点：producer id / epoch、幂等去重、`transactional.id`、transaction coordinator、`read_committed` 与 LSO、`sendOffsetsToTransaction`。
+- 示例：`examples/idempotent`、`examples/idempotent-retry`、`examples/transaction`（`-mode commit|abort|eos|read`）。
+- 实测结论：
+  - 幂等开启时日志段里是 `producerId: 2000, baseSequence: 0/1`，关闭时是 `producerId: -1`；同一业务消息发两次仍然落两条 → **幂等 ≠ 业务去重**。
+  - 重试去重（`examples/idempotent-retry`）：冻结分区的一个 follower + `acks=all` + 短请求超时，制造「已写入 leader 但响应被卡住 → 客户端重发」的场景。关闭幂等时 broker 上真实落了 **10 条**（offset 0–9，同一 payload），开启幂等时只有 **1 条**（重试被 producerId+sequence 去重）。
+  - 事务未结束时 `read_committed=0`、`read_uncommitted=1`（LSO 挡住未决事务）；abort 后 `read_committed` 不变、`read_uncommitted` 增加（脏数据留在日志里但对读已提交不可见）。
+  - EOS：6 条输入 → 输出 6 条且组位点 3+3；`-fail` 中止后位点仍 3/3（LAG=3）、输出 `read_committed=6 / read_uncommitted=12`。
+  - **踩坑**：`CommitRecords` 是普通 `OffsetCommit`，不参与事务（abort 后位点仍被推进）；正确做法是 `kgo.NewGroupTransactSession`，由 `End()` 发 `TxnOffsetCommit`。
+- 验收：能说清「幂等只解决单分区单会话重试重复，事务解决跨分区原子性与位点原子提交」，并能解释 `examples/idempotent-retry` 里 `acks=all` 的「已写 leader、未确认」窗口。
 
 ### 2.2 消费组进阶与 rebalance
 
-- 知识点：eager vs cooperative-sticky（增量 rebalance）、`session.timeout` / `heartbeat.interval`、`max.poll.interval` 导致的踢出、static membership（`group.instance.id`）、`__consumer_offsets` 的分区与 coordinator 定位。
-- Go 示例：`examples/rebalance`——显式设置 `kgo.Balancer(kgo.CooperativeStickyBalancer())`，打印每轮分配结果；配合静态成员对比「重启是否触发 rebalance」。
-- 实验：让一个消费者处理消息时故意 sleep 超过 `max.poll.interval`，观察它被踢出、分区被重新分配；对比 cooperative 与 eager 的 revoke 行为差异。
-- 验收：能解释「为什么 rebalance 期间可能重复消费」「如何减少 rebalance 次数」。
+- 知识点：eager vs cooperative-sticky、`session.timeout` / `heartbeat.interval`、静态成员（`group.instance.id`）、`__consumer_offsets` 与 coordinator。
+- 示例：`examples/rebalance`（`-cooperative`、`-instance-id`、`-session-timeout`、`-slow`）。
+- 实测结论：
+  - cooperative：实例1 初始 `[0 1 2]`，新实例加入时只回收 `[2]`；
+  - eager：实例1 先被回收 `[0 1 2]` 再重新分配到 `[1 2]`，新实例拿 `[0]`；
+  - `kill -9` 一个实例，约 10s（session timeout）后另一实例接管 `[0 1]`；
+  - 静态成员在 session timeout 内用同一 `instance-id` 重启，直接拿回原分区，其他成员无 rebalance 事件；
+  - franz-go 不强制 Java 的 `max.poll.interval.ms`（心跳独立），因此「被踢出」用进程强杀 + session timeout 复现。
+- 验收：能解释「rebalance 期间为什么可能重复消费」「静态成员如何减少 rebalance」。
 
 ### 2.3 压缩、批量与发送可靠性
 
-- 知识点：`compression.type`（lz4/zstd/gzip）、`linger.ms` + `batch.size` 的权衡、`acks` 与 `min.insync.replicas`、重试与 `delivery.timeout`、`enable.idempotence`。
-- Go 示例：`examples/throughput`——同一批消息在「无压缩/逐条发送」与「zstd + 批量 + linger」两种配置下的吞吐与延迟对比。
-- 实验：固定消息量，改参数跑多轮，记录耗时；再把 `min.insync.replicas=2` 后停掉一个 broker，观察 `acks=all` 是否开始失败（NOT_ENOUGH_REPLICAS）。
-- 验收：能给出「低延迟」与「高吞吐」两组参数，并说明代价。
+- 知识点：`compression.type`（lz4/zstd/gzip）、`linger` + `batch`、`acks` 与 `min.insync.replicas`、`delivery.timeout`。
+- 示例：`examples/throughput`（`-mode sync|batch`、`-compression`）。
+- 实测（256B/条）：
+
+  | 模式 | 条数 | 耗时 | 吞吐 |
+  | --- | --- | --- | --- |
+  | sync | 2000 | 4.49s | 445 msg/s，0.11 MB/s |
+  | batch + none | 20000 | 0.13s | 156858 msg/s，38.30 MB/s |
+  | batch + zstd | 20000 | 0.09s | 224510 msg/s，54.81 MB/s |
+
+- 可靠性实验：把 topic 的 `min.insync.replicas` 调成 3 后停 1 个 broker，写入停止增长并最终以
+  `records have timed out before they were able to be produced` 失败（底层 `NOT_ENOUGH_REPLICAS`，客户端重试到 `delivery.timeout`）。
+- 验收：能给出「低延迟」与「高吞吐」两组参数，并说清各自代价。
 
 ### 2.4 多分区、多副本与容错
 
-- 知识点：replication factor、leader/follower、ISR、`unclean.leader.election`、leader 迁移、分区再分配（`kafka-reassign-partitions.sh`）、机架感知。
-- Go 示例：`examples/replication`——生产持续写入，同时用 `kadm` 打印各分区 leader 与 ISR；杀掉 leader 所在 broker，观察 leader 切换与新 ISR。
-- 实验：3 broker、`replication.factor=3`、`min.insync.replicas=2`，停一个 broker 仍可写；停两个 broker 写入失败（`NOT_ENOUGH_REPLICAS`）。
-- 验收：能画出「写入时 leader 与 follower 的交互」和「HW 之前的消息对消费者不可见」。
+- 知识点：replication factor、leader/follower、ISR、leader 迁移、`unclean.leader.election`。
+- 示例：`examples/replication`（持续写入 + 周期打印 leader/ISR，`-min-isr` 可建严格 topic）。
+- 实测结论：
+  - 停 kafka-2：约 2s 内 `p0 leader:2→3`、三个分区 ISR 由 3 收缩到 2，写入零失败（min ISR=2 仍满足）；
+  - 恢复 kafka-2：ISR 扩张回 3（`[3,1,2]`）；
+  - 优雅停机时 broker 主动离组，ISR **立刻**收缩；异常挂掉才会等 `replica.lag.time.max.ms`。
+- 验收：能画出「写入时 leader 与 follower 的交互」，并解释 HW 之前的消息为什么对消费者不可见。
 
 ### 2.5 消息保留、清理与 compaction
 
-- 知识点：`retention.ms/bytes`、segment 滚动（`segment.bytes`/`segment.ms`）、`cleanup.policy=compact`、tombstone 删除、`__consumer_offsets` 就是 compact topic。
-- Go 示例：`examples/compact`——建 compact topic，对同一 key 反复写，再用消费者从头读，验证「只保留每个 key 的最新值」。
-- 实验：把 `segment.bytes` 调小（如 1MB），写入后到容器里 `ls /var/lib/kafka/data/<topic>-0`，看 `.log/.index/.timeindex` 按滚动出现。
-- 验收：能解释「为什么 compact 适合存状态快照类数据」。
+- 知识点：`retention.ms/bytes`、segment 滚动、`cleanup.policy=compact`、tombstone、`__consumer_offsets` 本身是 compact topic。
+- 示例：`examples/compaction`、`examples/retention`。
+- 实测结论：
+  - compaction：3 个 key × 4 版 = 12 条，压缩后只剩 4 条（3 条最新值 + 1 条 roll 记录），offset 从 9 开始、不连续；
+  - **活跃 segment 不会被压缩**：必须再写一条记录把最后一个 segment 顶成非活跃段（第一版实验只清到 v3 就是因为这个）；
+  - retention：`retention.ms=10s` 时 `log-start-offset` 从 0 前移到 20，从头消费读到 0 条；删除以 segment 为单位整段进行。
+- 验收：能解释「为什么 compact 适合存状态快照」「retention 为什么会让起始位点前移而不是变小」。
 
-### 2.6 生态与工程化（选做）
+### 2.6 生态与工程化（选做，未做）
 
-- Schema Registry / Avro-Protobuf 序列化与版本兼容；Kafka Connect；可观测性（consumer lag、JMX 指标）；`kadm` 做运维自动化（扩分区、查副本）。
-- Go 示例：`examples/observability`——用 `kadm` 定时采集 lag 并打印，模拟监控面板。
+- Schema Registry / Avro-Protobuf、Kafka Connect、可观测性（consumer lag、JMX）、用 `kadm` 做扩分区等运维自动化。
 
 ---
 
@@ -98,7 +124,7 @@
 ### 3.1 日志存储与索引
 
 - 要理解：partition 目录结构、`.log` 追加写、`.index`（稀疏 offset 索引）、`.timeindex`、segment 生命周期、页缓存（page cache）与「Kafka 不自己缓存消息」。
-- 实验：`podman exec kafka sh -c 'ls -l /var/lib/kafka/data/demo-basic-0'`；用 `kafka-dump-log.sh --files ... --deep-iteration` 直接读 segment，对照 Go 消费者看到的 offset；把 `segment.bytes` 调小后观察文件切分。
+- 实验：`podman exec kafka-1 sh -c 'ls -l /var/lib/kafka/data/demo-basic-0'`（3 节点下每个 broker 各持有一份副本，重点看同一个分区在不同 broker 上的文件）；用 `kafka-dump-log.sh --files ... --deep-iteration` 直接读 segment，对照 Go 消费者看到的 offset；把 `segment.bytes` 调小后观察文件切分。
 - Go 侧：`examples/storage`——按 offset 精确消费（`kgo.ConsumePartitions` 指定起始 offset），验证「任意 offset 都能定位」。
 
 ### 3.2 副本同步、ISR 与 HW/LEO
@@ -135,14 +161,15 @@
 ## 推进节奏建议
 
 1. 阶段二每完成一个小节，都在 `examples/` 下留下可重跑的示例（保持「一个示例只讲一件事」）。
-2. 阶段二开始时先补三节点脚本，后续副本/故障实验都复用它；单节点脚本继续用于快速验证。
+2. 阶段二已完成三节点脚本与全部实验；后续阶段三的副本/故障实验直接复用 `./deploy/kafka.sh stop-broker`、`start-broker`。
 3. 阶段三每个实验都记录一份「命令 + 现象 + 结论」到自己的笔记里，重点是能向别人解释现象，而不是记配置项。
 
 ## 自检清单
 
-- [ ] 能解释 key 与分区、分区与顺序的关系
-- [ ] 能说清 LAG、位点提交与重复消费的因果
-- [ ] 能写事务生产/消费并解释 `read_committed`
-- [ ] 能解释 ISR、HW、LEO 三者关系，并在 3 节点上复现 leader 切换
-- [ ] 能说明 KRaft controller 的作用与选举过程
-- [ ] 能直接读 `__consumer_offsets` 和日志 segment 文件
+- [x] 能解释 key 与分区、分区与顺序的关系
+- [x] 能说清 LAG、位点提交与重复消费的因果
+- [x] 能写事务生产/消费并解释 `read_committed`
+- [x] 能在 3 节点上复现 leader 切换与 ISR 收缩/扩张
+- [ ] 能说明 KRaft controller 的作用与选举过程（阶段三）
+- [ ] 能解释 HW 与 LEO 的关系（阶段三）
+- [ ] 能直接读 `__consumer_offsets`（阶段三；日志 segment 已能读）

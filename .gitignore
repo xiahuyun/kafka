@@ -17,6 +17,14 @@
 /group
 /partition
 /admin
+/transaction
+/idempotent
+/idempotent-retry
+/rebalance
+/replication
+/throughput
+/compaction
+/retention
 
 # Code coverage profiles and other test artifacts
 *.out

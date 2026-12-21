@@ -25,6 +25,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kadm"
@@ -78,7 +79,7 @@ func kafkaPartitionForKey(key []byte, numPartitions int) int32 {
 }
 
 func main() {
-	brokers := flag.String("brokers", "localhost:9092", "broker 地址")
+	brokers := flag.String("brokers", "localhost:19092,localhost:19094,localhost:19095", "broker 地址")
 	topic := flag.String("topic", "demo-basic", "要消费的 topic")
 	timeout := flag.Duration("timeout", 10*time.Second, "最长运行时间，到时自动退出")
 	partition := flag.Int("partition", -1, "只消费指定分区 id（与 -key 互斥）")
@@ -92,7 +93,7 @@ func main() {
 	ctx := context.Background()
 
 	// ---- 第一步：拿到 topic 的分区列表，用于解析 -key 模式 ----
-	metaClient, err := kgo.NewClient(kgo.SeedBrokers(*brokers))
+	metaClient, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*brokers, ",")...))
 	if err != nil {
 		log.Fatalf("创建元数据客户端失败: %v", err)
 	}
@@ -146,7 +147,7 @@ func main() {
 
 	// ---- 第三步：构造消费者客户端 ----
 	clientOpts := []kgo.Opt{
-		kgo.SeedBrokers(*brokers),
+		kgo.SeedBrokers(strings.Split(*brokers, ",")...),
 		// 没有已提交位点时从最早开始读；改成 kgo.NewOffset().AtEnd() 则只看新消息
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 	}

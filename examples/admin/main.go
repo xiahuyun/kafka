@@ -14,21 +14,22 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 func main() {
-	brokers := flag.String("brokers", "localhost:9092", "broker 地址")
+	brokers := flag.String("brokers", "localhost:19092,localhost:19094,localhost:19095", "broker 地址")
 	topic := flag.String("topic", "demo-partition", "目标 topic")
 	partitions := flag.Int("partitions", 3, "分区数（只有创建时生效）")
-	replicas := flag.Int("replicas", 1, "副本数（单节点环境只能是 1）")
+	replicas := flag.Int("replicas", 3, "副本数（3 节点集群默认 3，单节点时改 -replicas 1）")
 	listOnly := flag.Bool("list", false, "只列出 topic 后退出")
 	deleteTopic := flag.Bool("delete", false, "删除指定 topic")
 	flag.Parse()
 
-	client, err := kgo.NewClient(kgo.SeedBrokers(*brokers))
+	client, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*brokers, ",")...))
 	if err != nil {
 		log.Fatalf("连接 Kafka 失败: %v", err)
 	}

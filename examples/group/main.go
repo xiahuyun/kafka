@@ -18,6 +18,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -25,14 +26,14 @@ import (
 )
 
 func main() {
-	brokers := flag.String("brokers", "localhost:9092", "broker 地址")
+	brokers := flag.String("brokers", "localhost:19092,localhost:19094,localhost:19095", "broker 地址")
 	topic := flag.String("topic", "demo-group", "消费的 topic")
 	group := flag.String("group", "demo-group-1", "消费组 ID")
 	timeout := flag.Duration("timeout", 30*time.Second, "最长运行时间")
 	flag.Parse()
 
 	client, err := kgo.NewClient(
-		kgo.SeedBrokers(*brokers),
+		kgo.SeedBrokers(strings.Split(*brokers, ",")...),
 		kgo.ConsumerGroup(*group),
 		kgo.ConsumeTopics(*topic),
 		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),

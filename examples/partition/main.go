@@ -17,20 +17,21 @@ import (
 	"fmt"
 	"log"
 	"sort"
+	"strings"
 
 	"github.com/twmb/franz-go/pkg/kadm"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 func main() {
-	brokers := flag.String("brokers", "localhost:9092", "broker 地址")
+	brokers := flag.String("brokers", "localhost:19092,localhost:19094,localhost:19095", "broker 地址")
 	topic := flag.String("topic", "demo-partition", "实验用 topic（建议 3 分区）")
 	flag.Parse()
 
 	ctx := context.Background()
 
 	// ---- 1. 先看看这个 topic 有几个分区、leader 是谁 ----
-	metaClient, err := kgo.NewClient(kgo.SeedBrokers(*brokers))
+	metaClient, err := kgo.NewClient(kgo.SeedBrokers(strings.Split(*brokers, ",")...))
 	must(err)
 	details, err := kadm.NewClient(metaClient).ListTopics(ctx, *topic)
 	must(err)
@@ -51,7 +52,7 @@ func main() {
 
 	// ---- 2. 相同 key 重复发送，观察是否总是进入同一分区 ----
 	routingClient, err := kgo.NewClient(
-		kgo.SeedBrokers(*brokers),
+		kgo.SeedBrokers(strings.Split(*brokers, ",")...),
 		kgo.DefaultProduceTopic(*topic),
 		// 默认分区器：有 key 时按 key 哈希（murmur2），保证同 key 同分区
 		kgo.RecordPartitioner(kgo.StickyKeyPartitioner(nil)),
@@ -92,7 +93,7 @@ func main() {
 
 	// ---- 3. 显式指定分区 ----
 	manualClient, err := kgo.NewClient(
-		kgo.SeedBrokers(*brokers),
+		kgo.SeedBrokers(strings.Split(*brokers, ",")...),
 		kgo.DefaultProduceTopic(*topic),
 		// ManualPartitioner 会直接使用 Record.Partition 字段
 		kgo.RecordPartitioner(kgo.ManualPartitioner()),
