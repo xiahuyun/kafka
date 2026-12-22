@@ -1,10 +1,11 @@
 // 重试去重实验：证明「幂等只在客户端重试时生效」。
 //
 // 制造「消息已写入，但客户端拿不到响应只能重发」的场景：
-//   topic 用 1 分区 3 副本、acks=all，生产前把一个 **follower** 冻结（podman pause）。
-//   leader 收到请求后会立刻把消息写进自己的日志，但要等 ISR 里所有副本确认才返回响应；
-//   被冻结的 follower 迟迟不确认，于是客户端请求超时 → 重发同一批数据。
-//   （broker 侧 replica.lag.time.max.ms=5s，超时后 leader 把该 follower 移出 ISR，挂起的请求才被确认。）
+//
+//	topic 用 1 分区 3 副本、acks=all，生产前把一个 **follower** 冻结（podman pause）。
+//	leader 收到请求后会立刻把消息写进自己的日志，但要等 ISR 里所有副本确认才返回响应；
+//	被冻结的 follower 迟迟不确认，于是客户端请求超时 → 重发同一批数据。
+//	（broker 侧 replica.lag.time.max.ms=5s，超时后 leader 把该 follower 移出 ISR，挂起的请求才被确认。）
 //
 // 于是 broker 会收到「原始请求 + 若干次重试」：
 //   - 关闭幂等：每次重试都真的追加一遍 → 同一 payload 落多条，offset 连续增长；

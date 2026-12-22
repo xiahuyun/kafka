@@ -3,7 +3,7 @@
 目标：**会用 + 懂原理**。每个阶段都配「能跑的 Go 代码」和「能在本地验证现象的动手实验」，而不是只看文档。
 
 ```text
-阶段一 基本用法（已完成）   →  阶段二 高级特性  →  阶段三 底层原理
+阶段一 基本用法（已完成）   →  阶段二 高级特性（已完成）  →  阶段三 底层原理（已完成）
 生产者/消费者/消费组/分区      事务/幂等/rebalance/压缩   日志存储/ISR/controller/协调器
 单节点 KRaft 足够             需要 3 broker 才能看副本    需要 3 broker + 直接读日志文件
 ```
@@ -117,52 +117,106 @@
 
 ---
 
-## 阶段三：底层原理（用实验而不是源码去理解）
+## 阶段三：底层原理（已完成，下面是实测结论）
 
 原则：每个原理都对应一个「配置开关 + 容器内命令 + 少量 Go 代码」的组合，用现象反推机制。
+所有结论都来自本机 3 节点 KRaft 实跑，命令与完整输出见 [README 阶段三](../README.md)。
 
-### 3.1 日志存储与索引
+### 3.1 日志存储与索引（已完成）
 
-- 要理解：partition 目录结构、`.log` 追加写、`.index`（稀疏 offset 索引）、`.timeindex`、segment 生命周期、页缓存（page cache）与「Kafka 不自己缓存消息」。
-- 实验：`podman exec kafka-1 sh -c 'ls -l /var/lib/kafka/data/demo-basic-0'`（3 节点下每个 broker 各持有一份副本，重点看同一个分区在不同 broker 上的文件）；用 `kafka-dump-log.sh --files ... --deep-iteration` 直接读 segment，对照 Go 消费者看到的 offset；把 `segment.bytes` 调小后观察文件切分。
-- Go 侧：`examples/storage`——按 offset 精确消费（`kgo.ConsumePartitions` 指定起始 offset），验证「任意 offset 都能定位」。
+- 知识点：partition 目录结构、`.log` 追加写、`.index`（稀疏 offset 索引）、`.timeindex`、segment 滚动、page cache。
+- 示例：`examples/storage`（查 log start / LEO，按任意 offset 精确消费）。
+- 实测结论：
+  - `segment.bytes=1MB` + 20000 条 1KB 记录 → 20 个 segment，文件名即起始 offset（0、1005、2010…19095），每段 1042252 字节 / 1005 条；
+  - `.index` 里是稀疏条目：9045 段共 1005 条记录只留 **66 个索引项**（每 ~15 条一个），`od -tu4 --endian=big` 解出 `(29,15556)`、`(44,31112)`… 与 dump 出的 batch `position: 0 size: 15556` 一一对应；
+  - 段滚完后索引文件被裁回真实大小（528B），活跃段索引仍预分配 10MB；
+  - `examples/storage -offset 9074` 正好读到 9074/9075/9076；`-offset -2` 停在 LEO=20000 读 0 条；超过 LEO 直接报错。
+- 验收：能解释「offset 是逻辑位点，broker 靠稀疏索引找到近似位置后顺序扫描」，以及为什么索引文件远小于日志文件。
 
-### 3.2 副本同步、ISR 与 HW/LEO
+### 3.2 副本同步、ISR 与 HW/LEO（已完成）
 
-- 要理解：LEO（日志末端位点）、HW（高水位，消费者只能读到 HW 之前）、follower 拉取复制、ISR 收缩/扩张、`replica.lag.time.max.ms`。
-- 实验：3 broker 下停掉一个 follower → 几秒后 ISR 从 3 变 2（`kafka-topics.sh --describe` 观察）；恢复后 ISR 回到 3；把 `acks=1` 与 `acks=all` 在故障下的表现做对比。
-- Go 侧：`examples/isr`——持续写 + 定期打印分区 ISR，配合手动停 broker，输出 ISR 变化时间线。
+- 知识点：LEO、HW（消费者只能读到 HW 之前）、follower 拉取复制、ISR 收缩/扩张、`replica.lag.time.max.ms`、broker metrics。
+- 示例：`examples/isr`（`-mode produce -acks 1 -interval …` + `-mode status`），`examples/metrics`（直接读 Fetch 响应里的 HW/LSO）。
+- 实测结论：
+  - 冻结 1 个 follower 后 `acks=1` 写 5 条：`ListOffsets`/消费者的 end offset 停在 0，leader 日志实际已有 5 条（385B），**LEO > HW**；
+  - 约 12s（等 `replica.lag.time.max.ms`=5s 的检查周期）后该 follower 被踢出 ISR（`Isr: 2,1`），HW 立刻追到 5，数据才可读；
+  - 解冻后 ISR 回到 2,1,3，`kafka-replica-verification` 报 `max lag is 0 … at offset 8`；
+  - 同时冻结 2 个 follower 时 ISR **一直不收缩**（仍 2,1,3）、HW 卡在 5：因为 controller quorum 也丢了多数派，ISR 变更提交不了；
+  - **不再靠「数能读几条」反推**：JMX 的 `kafka.log:type=Log,name=LogEndOffset` 给出每个副本自己的 LEO（实测 leader=25、in-sync follower=25），
+    Fetch 响应的 `HighWatermark=19`/`LastStableOffset=19` 是 broker 直接报的；ISR 收缩后 HW=25 与 LEO 相等。
+- 验收：能说清「HW = ISR 中最小 LEO」「ISR 收缩为什么能让 HW 前进」，并能解释 `acks=1` 下写入成功但消费者读不到的窗口。
 
-### 3.3 Controller 与选举（KRaft）
+### 3.3 Controller 与选举（KRaft）（已完成）
 
-- 要理解：KRaft 中 controller quorum（Raft）、active controller 的职责（分区 leader 选举、ISR 变更、集群元数据）、broker 注册与心跳、`meta.properties`、`__cluster_metadata` 日志。
-- 实验：三节点 KRaft 中杀掉 active controller，观察新 controller 选出与客户端短暂错误；用 `kafka-metadata-quorum.sh --describe --status` 查看 quorum 状态和 leader。
-- Go 侧：`examples/controller`——写入过程中打印 `client.BrokerMetadata`/请求错误，观察切换期间的错误码与自动恢复。
+- 知识点：controller quorum（Raft）、active controller 的职责、broker 注册、`meta.properties`、`__cluster_metadata` 日志与快照。
+- 示例：`examples/controller`（持续写 + 打印 controller id / `DescribeQuorum` 的 active controller、epoch、各 voter LEO）。
+- 实测结论：
+  - `kafka-metadata-quorum describe --status` 的 `LeaderId` 就是 active controller；`--replication` 里三个 voter 的 LEO/Lag 与 leader 一致（3429 / lag 0）；
+  - 元数据日志在 `/var/lib/kafka/data/__cluster_metadata-0/`（干净集群 238KB；跑久或 Raft 触发快照后会多出 `.snapshot` 与 `.checkpoint`），`meta.properties` 里有 cluster.id / directory.id / node.id；
+  - 停掉 active controller（1）：active controller 换成 2、`LeaderEpoch` 22→23、挂掉的 voter 显示 `LEO=-1`；期间**写入 255 条全成功、0 失败、最大耗时 539ms** —— produce 不经过 controller；
+  - 反过来，需要 controller 的操作（建 topic）在 controller 不可用时会失败并卡住重试（实测 `UNKNOWN_TOPIC_OR_PARTITION`，单次卡 15.5s）。
+- 验收：能说明「controller 是元数据唯一写入者，数据面只要分区 leader 在就不受影响」，并解释 Raft 多数派与元数据冻结的关系。
 
-### 3.4 消费组协调器与 `__consumer_offsets`
+### 3.4 消费组协调器与 `__consumer_offsets`（已完成）
 
-- 要理解：coordinator 如何由 `groupId` 哈希定位到 `__consumer_offsets` 的某个分区、JoinGroup/SyncGroup 流程、位点提交写入的就是这个内部 topic、`__consumer_offsets` 的 compact 特性。
-- 实验：用 `kafka-console-consumer.sh --topic __consumer_offsets --formatter "kafka.coordinator.group.GroupMetadataManager\$OffsetsMessageFormatter"` 直接读位点提交记录；对照 `--describe` 里的数值。
-- Go 侧：`examples/offsets`——消费 `__consumer_offsets`，把「提交位点」这个动作还原成一条条真实消息。
+- 知识点：`partition = abs(hash(groupId)) % 50` → 该分区 leader 即 coordinator、JoinGroup/SyncGroup、位点提交就是写这个内部 topic、compact 特性。
+- 示例：`examples/offsets`（自己解 key/value 二进制，不依赖 Java formatter）。
+- 实测结论：
+  - `hash('stage3-g1') = 1835858050` → 分区 0；`__consumer_offsets-0` 的 leader 是 broker 3，`kafka-consumer-groups --state` 也报 coordinator = kafka-3；
+  - Java formatter 与 `examples/offsets` 解出的位点一致：p0=1、p1=3、p2=5，与 `--describe` 的 `CURRENT-OFFSET` 完全对上；
+  - key 29 字节（version+group+topic+partition）、value 64 字节（version+offset+leaderEpoch+metadata+commitTimestamp），该 topic 是 `cleanup.policy=compact`。
+- 验收：能解释「位点存在哪、为什么换消费者进程位点还在、coordinator 为什么是固定的某个 broker」。
 
-### 3.5 事务的内部实现
+### 3.5 事务的内部实现（已完成）
 
-- 要理解：`__transaction_state`、transaction coordinator、prepare/commit/abort marker、LSO（last stable offset）如何让 `read_committed` 消费者跳过未提交数据、超时中止。
-- 实验：事务进行中（未 commit）用 `read_committed` 与 `read_uncommitted` 两个消费者同时读，对比可见性；abort 后再看 marker 记录。
-- Go 侧：复用阶段二的 `examples/transaction`，增加「读取 `__transaction_state`」的观察代码。
+- 知识点：`__transaction_state`、control batch / commit-abort marker、LSO 与 `read_committed`、epoch 递增与 fencing。
+- 示例：复用 `examples/transaction`（`-mode commit|abort|eos|read`）。
+- 实测结论：
+  - 事务输出 topic 的日志里，数据 batch 之后紧跟一个 `isControl: true`、`count: 1`、`baseSequence: -1` 的控制 batch；
+  - dump 出来能看到 `endTxnMarker: COMMIT coordinatorEpoch: 2` 与 `endTxnMarker: ABORT coordinatorEpoch: 2`，marker 会写进每个参与分区，且每次新事务 `producerEpoch` 递增（4 → 5）；
+  - 协调器状态在 `__transaction_state-38`（`transactional.id` 哈希），同一 key 每次状态迁移追加一条（本次自检该分区累计 27 个 batch），topic 为 compact；
+  - 未结束时 `read_committed` 看不到数据、`read_uncommitted` 能看到（阶段二已量化：0 条 vs 2 条）。
+- 验收：能画出「写数据 → 写 marker → 更新 `__transaction_state`」的流程，并说明 LSO 如何决定 `read_committed` 的可见边界。
 
-### 3.6 网络与请求处理（选读）
+### 3.6 网络与请求处理（已完成）
 
-- 要理解：请求/响应协议（Produce/Fetch/ListOffsets/Metadata）、Acceptor + 网络线程 + 请求队列 + 处理线程池、零拷贝（sendfile）在 Fetch 上的作用、为什么「顺序读写 + 页缓存」让 Kafka 快。
-- 实验：调 `num.network.threads`/`num.io.threads`、`socket.request.max.bytes` 并观察吞吐；用 `kafka-producer-perf-test.sh` 与自己的 Go 压测结果对照。
+- 知识点：Acceptor + network 线程 + 请求队列 + io 线程池、Produce/Fetch 协议、零拷贝（sendfile）与 page cache。
+- 实测结论：
+  - broker 默认 `num.network.threads=3`、`num.io.threads=8`，线程 dump 里对应 `data-plane-kafka-network-thread-*` 9 个（3 套 listener）、`socket-acceptor-*` 3 个、`request-handler-0..7` 8 个；
+  - 写 300MB（`acks=1`，无压缩）：8212 records/s、8.02 MB/s（首次实测 17312/16.91，随机器负载波动）；写前后 VM 的 `buff/cache` 从 1212MB 涨到 2108MB（+896MB ≈ 3 副本 × 293MB），JVM RSS 仍只有 449MB（`-Xmx512m`）→ 消息进内核页缓存而不是 Java 堆；
+  - 紧接着读同一份数据：292.97MB / 2.705s = 108.31 MB/s（fetch 133.29 MB/s），说明命中页缓存；
+  - 零拷贝无法直接观测：fetch 走 `FileChannel.transferTo` → `sendfile(2)`，数据从页缓存直接进 socket buffer，省两次拷贝；本实验只能从「读取速度接近内存 + JVM 堆不增长」间接印证。
+- 调 `num.io.threads` 对照压测（客户端放在 broker 容器内直连 `localhost:19092`，每档 200000 条 × 1KB、`acks=1`）：
+
+  | io 线程 | 写入 | 读取 |
+  | --- | --- | --- |
+  | 2 | 35657 rec/s（34.82 MB/s） | 208 MB/s |
+  | 8（默认） | 23886 rec/s（23.33 MB/s） | 210 MB/s |
+  | 16 | 32648 / 36798 / 33222 rec/s（31.88–35.94 MB/s） | 213 MB/s |
+
+  结论：**没有可观测的正相关**——读取几乎不变，写入波动（24k–37k）与同配置重复跑的波动（32k–37k）同量级；
+  这套负载没打到 io 线程（页缓存 + 内部 listener + 客户端同机），瓶颈是单机 CPU/网络栈，不是磁盘。
+- 验收：能解释「顺序写 + 页缓存 + sendfile」为什么让 Kafka 快，以及为什么调大 `num.io.threads` 对 IO 密集（非缓存命中）负载才有明显作用。
+
+### 3.7 非优雅宕机与 unclean leader 选举（已完成）
+
+- 知识点：`unclean.leader.election.enable`、ISR 全灭时的取舍（可用性 vs 数据完整性）、断电式宕机（SIGKILL）与优雅停机的区别。
+- 做法：`min.insync.replicas=1` + `acks=1` 冻结两个副本写入 → 等 ISR 收缩到只剩 leader → SIGKILL leader → 解冻并观察选举结果。
+- 实测结论：
+  - **3 节点全 controller 做不出对比**：冻结两个 follower 会让 controller quorum 只剩 1/3，ISR 收缩提交不了，
+    controller 仍以为 follower 在 ISR 里 → `unclean=true` 和 `false` 都会选出一个 LEO=0 的副本，各丢 10 条（老 leader 日志被截断成 0）。
+  - 临时加一个 broker-only 的 kafka-4、把副本放在 `1:2:4`（quorum 仍是 1,2,3）后才能真正对比：
+    - `true`：ISR=`[1]`、leader 有 10 条（2151B），SIGKILL 后从落后副本硬选出 leader=2，可读 **0 条，数据丢失**，三副本 LEO 全 0；
+    - `false`：同样操作后 `Leader: none`（分区离线，读不到但不丢），老 leader 重启后 `Leader: 1`，三副本 LEO=10，数据完好。
+  - 结论：unclean 只解决「ISR 全灭」这种情况；**ISR 信息过期时两种配置都可能丢数据**，前提是 controller 健康、ISR 是最新的。
 
 ---
 
 ## 推进节奏建议
 
-1. 阶段二每完成一个小节，都在 `examples/` 下留下可重跑的示例（保持「一个示例只讲一件事」）。
-2. 阶段二已完成三节点脚本与全部实验；后续阶段三的副本/故障实验直接复用 `./deploy/kafka.sh stop-broker`、`start-broker`。
-3. 阶段三每个实验都记录一份「命令 + 现象 + 结论」到自己的笔记里，重点是能向别人解释现象，而不是记配置项。
+1. 每完成一个小节，都在 `examples/` 下留下可重跑的示例（保持「一个示例只讲一件事」）。
+2. 副本/故障实验统一复用 `./deploy/kafka.sh stop-broker`、`start-broker`、`podman pause/unpause`。
+3. 每个实验都记录一份「命令 + 真实输出 + 结论」，重点是能向别人解释现象，而不是记配置项。
 
 ## 自检清单
 
@@ -170,6 +224,10 @@
 - [x] 能说清 LAG、位点提交与重复消费的因果
 - [x] 能写事务生产/消费并解释 `read_committed`
 - [x] 能在 3 节点上复现 leader 切换与 ISR 收缩/扩张
-- [ ] 能说明 KRaft controller 的作用与选举过程（阶段三）
-- [ ] 能解释 HW 与 LEO 的关系（阶段三）
-- [ ] 能直接读 `__consumer_offsets`（阶段三；日志 segment 已能读）
+- [x] 能说明 KRaft controller 的作用与选举过程
+- [x] 能解释 HW 与 LEO 的关系（并用冻结 follower 制造 LEO > HW）
+- [x] 能直接读 `__consumer_offsets` 与日志 segment、稀疏索引
+- [x] 能说明事务的 control batch / marker / `__transaction_state` / LSO
+- [x] 能解释请求处理线程模型与「页缓存 + sendfile」为什么快
+- [x] 能用 broker 报的指标（JMX `LogEndOffset` + Fetch 响应 `HighWatermark`）复核 HW/LEO，而不是靠「数能读几条」
+- [x] 能解释 `unclean.leader.election.enable` 的取舍，并用断电式宕机复现「丢数据 vs 分区离线」

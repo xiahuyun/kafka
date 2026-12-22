@@ -102,5 +102,5 @@ func main() {
 
 	fmt.Printf("\n共发送 %d 条到 topic=%s（成功 %d，失败 %d）\n", *count, *topic, successCount, failCount)
 	fmt.Printf("当前 producer PID=%d, epoch=%d（同一分区内 seq 从此继续递增）\n", realPID, realEpoch)
-	fmt.Println("查看位点变化：./deploy/kafka.sh cli kafka-get-offsets.sh --bootstrap-server localhost:9092 --topic " + *topic)
+	fmt.Println("查看位点变化：./deploy/kafka.sh cli kafka-get-offsets.sh --bootstrap-server localhost:19092 --topic " + *topic)
 }

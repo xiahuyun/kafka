@@ -98,5 +98,5 @@ func main() {
 	}
 
 	fmt.Printf("\n退出。消费组位点保存在内部 topic __consumer_offsets 中，可用下面的命令查看：\n"+
-		"  ./deploy/kafka.sh cli kafka-consumer-groups.sh --bootstrap-server localhost:9092 --group %s --describe\n", *group)
+		"  ./deploy/kafka.sh cli kafka-consumer-groups.sh --bootstrap-server localhost:19092 --group %s --describe\n", *group)
 }

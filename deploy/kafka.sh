@@ -4,6 +4,8 @@
 # 拓扑：kafka-1/2/3 每个节点都同时是 broker + controller，controller quorum 由 3 个节点组成。
 # 每个 broker 两个 listener：INTERNAL（节点间通信，容器网络内 19092）与 EXTERNAL（宿主机访问）。
 # 宿主机端口：kafka-1→19092，kafka-2→19094，kafka-3→19095。
+# 另外每个节点都开了 JMX（容器内 localhost:9999，不映射到宿主机），
+# 用 kafka-run-class.sh kafka.tools.JmxTool 在容器里直接读 LogEndOffset / HighWatermark / ISR 指标。
 #
 # 用法：
 #   ./deploy/kafka.sh start              启动/补齐 3 个 broker
@@ -22,6 +24,8 @@ NETWORK="${KAFKA_NETWORK:-kafka-net}"
 CLUSTER_ID="${KAFKA_CLUSTER_ID:-4L6g3nShT-eMCtK--X86sw}"
 BROKERS=3
 PORTS=(19092 19094 19095) # 与 kafka-1/2/3 一一对应（刻意避开 9092：podman 重建容器后旧转发可能失效）
+# 请求处理线程数（阶段三 3.6 的对照实验用）：KAFKA_NUM_IO_THREADS=2 ./deploy/kafka.sh start
+NUM_IO_THREADS="${KAFKA_NUM_IO_THREADS:-8}"
 
 # Kafka 官方镜像的脚本目录
 KAFKA_BIN=/opt/kafka/bin
@@ -65,6 +69,7 @@ create_broker() {
     -e KAFKA_CONTROLLER_QUORUM_VOTERS="1@kafka-1:9093,2@kafka-2:9093,3@kafka-3:9093" \
     -e KAFKA_LOG_DIRS=/var/lib/kafka/data \
     -e KAFKA_NUM_PARTITIONS=3 \
+    -e KAFKA_NUM_IO_THREADS="$NUM_IO_THREADS" \
     -e KAFKA_DEFAULT_REPLICATION_FACTOR=3 \
     -e KAFKA_MIN_INSYNC_REPLICAS=2 \
     -e KAFKA_AUTO_CREATE_TOPICS_ENABLE=true \
@@ -79,6 +84,7 @@ create_broker() {
     -e KAFKA_LOG_RETENTION_CHECK_INTERVAL_MS=5000 \
     -e KAFKA_LOG_CLEANER_BACKOFF_MS=2000 \
     -e KAFKA_HEAP_OPTS="-Xmx512m -Xms256m" \
+    -e KAFKA_JMX_OPTS="-Dcom.sun.management.jmxremote -Dcom.sun.management.jmxremote.port=$((9100 + id)) -Dcom.sun.management.jmxremote.authenticate=false -Dcom.sun.management.jmxremote.ssl=false -Djava.rmi.server.hostname=localhost -Dcom.sun.management.jmxremote.rmi.port=$((9200 + id)) -Dcom.sun.management.jmxremote.local.only=false" \
     "$IMAGE" >/dev/null
   echo "已创建 ${name}（宿主机端口 ${port}）"
 }
@@ -89,7 +95,7 @@ wait_ready() {
   echo -n "等待 3 个 broker 就绪"
   for _ in $(seq 1 60); do
     local count
-    count=$(podman exec kafka-1 "$KAFKA_BIN/kafka-broker-api-versions.sh" \
+    count=$(podman exec -e KAFKA_JMX_OPTS= kafka-1 "$KAFKA_BIN/kafka-broker-api-versions.sh" \
       --bootstrap-server "$boot" 2>/dev/null | grep -c "id:" || true)
     if [ "${count:-0}" -ge "$BROKERS" ]; then
       echo " （就绪，bootstrap-server=${boot}）"
@@ -165,7 +171,9 @@ logs() {
 }
 
 cli() {
-  podman exec -it "$(name_of "${KAFKA_SHELL_BROKER:-1}")" "$KAFKA_BIN/$1" "${@:2}"
+  # 容器里带着 KAFKA_JMX_OPTS，直接跑 kafka-run-class.sh 会再起一个 JMX agent 抢同一个端口，
+  # 命令会以 BindException 失败，所以这里显式清空它。
+  podman exec -it -e KAFKA_JMX_OPTS= "$(name_of "${KAFKA_SHELL_BROKER:-1}")" "$KAFKA_BIN/$1" "${@:2}"
 }
 
 clean() {
